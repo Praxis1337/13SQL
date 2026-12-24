@@ -1,141 +1,133 @@
-# 13SQL – Self-Contained, Serverless SQL Database Engine
+# 13SQL
 
-## 1. Overview
+An embedded relational database engine written in C and C++17.
 
-**13SQL** provides both:
+13SQL builds both a CLI executable (`bin/13sql`) and a static engine library (`build/lib13sql.a`) exposing the `db::Database` API (`src/include/database.hpp`). Tables are stored as 4 KB slotted-page `.db` files inside `./data`, with plain-text `.schema` files for catalog metadata.
 
-- a **static library** (`lib13sql.a`) containing the database engine components
-- a **CLI executable** (`bin/13sql`) for development/testing (reads SQL from stdin or a file)
+## Supported SQL
 
-Unlike client-server databases, 13SQL is designed to be **embedded/serverless**: it can integrate directly into applications, storing data in a **single cross-platform file** while providing full ACID compliance.
+- `CREATE TABLE name (col type, ...);` with `INT` (`INT32`, `INTEGER`), `FLOAT` (`FLOAT64`, `DOUBLE`, `REAL`), `VARCHAR` (`TEXT`), and `BOOL` (`BOOLEAN`)
+- `INSERT INTO name VALUES (...);` with integer, float, boolean (`true`/`false`), and single-quoted string literals
+- `SELECT * FROM name [WHERE ...];` and column projection `SELECT c1, c2 FROM name [WHERE ...];`
+- `UPDATE name SET col = literal [, ...] [WHERE ...];`
+- `DELETE FROM name [WHERE ...];`
+- `ALTER TABLE name ADD [COLUMN] col type;` and `ALTER TABLE name DROP [COLUMN] col;`
+- `SHOW TABLES;` and `SHOW TABLE name;`
+- `WHERE` predicates with `AND` and `=`, `!=`, `<>`, `<`, `<=`, `>`, `>=` (either `column OP literal` or `literal OP column`)
+- Interactive REPL with history and dot commands (`.tables`, `.schema <table>`, `.clear`, `.help`, `.exit`)
 
-It is widely used in applications ranging from embedded systems to mobile devices, desktop apps, and even browsers.
+Not implemented yet:
 
----
+- `DROP TABLE`, `EXPLAIN`
+- `OR`, `NOT`, joins, ordering, limits, and aggregation
+- B+ tree indexing, buffer pool integration in the executor, transactions, and WAL
 
-## 2. Key Features
+## Requirements
 
-* **Serverless Architecture** – No separate server process; the library reads/writes directly to disk files.
-* **Self-Contained** – Minimal dependencies; single binary/library.
-* **Transactional (ACID)** – Full support for atomic commits, rollback, and crash recovery.
-* **Zero Configuration** – No setup, no administration required.
-* **Cross-Platform** – Works consistently across all major operating systems.
-* **Compact and Efficient** – Minimal memory footprint and high performance for embedded use cases.
-* **Full SQL Support** – Including joins, triggers, views, subqueries, and complex queries.
+- C++17 compiler (`g++` or `clang++`)
+- C17 compiler (`gcc` or `clang`)
+- GNU `make`
+- `python3` (for `tests/test_parser.py` and `tests/generate_big_table.py`)
 
----
+## Build and test
 
-## Build (current)
+```sh
+make            # build release binary at bin/13sql
+make lib        # build static library at build/lib13sql.a
+make debug      # build ASan + UBSan binary at bin/13sql-debug
+make test       # build and run unit tests, SQL integration test, and parser tests
+make clean      # remove build artifacts
+```
 
-- `make`: build the main executable `bin/13sql`
-- `make lib`: build the static library `lib13sql.a`
-- `make parser`: build the parser test executable `bin/simple_parser`
+To build with Clang:
 
-## 3. Architecture Overview
+```sh
+make CC=clang CXX=clang++
+```
 
-13SQL’s internal architecture is modular and consists of the following primary components:
+To install the binary, static library, and headers (defaults to `PREFIX=/usr/local`):
 
-### 3.1 Storage Engine
+```sh
+make install PREFIX=/usr/local
+make uninstall PREFIX=/usr/local
+```
 
-* Responsible for reading/writing **pages** to the database file.
-* Implements **page allocation, caching, and free page management**.
-* Only component allowed to access the physical file.
+Formatting and static analysis:
 
-### 3.2 Write-Ahead Logging (WAL)
+```sh
+make format
+make format-check
+make tidy
+```
 
-* Ensures **durability** by logging modifications before committing them to the database file.
-* Enables **crash recovery** by replaying committed changes.
-* Supports concurrent reads during writes.
+## Usage
 
-### 3.3 Checkpointing
+Run a SQL file:
 
-* Flushes **dirty pages** from memory to disk.
-* Truncates WAL entries corresponding to persisted pages.
-* Maintains database consistency and prevents WAL growth.
+```sh
+./bin/13sql script.sql
+```
 
-### 3.4 Indexing (B+ Trees)
+Pipe SQL over stdin:
 
-* Organizes table and index pages for **efficient lookups and range queries**.
-* Supports balanced tree operations: search, insert, delete, and page splits/merges.
+```sh
+printf "CREATE TABLE t (id INT);\nINSERT INTO t VALUES (1);\nSELECT * FROM t;\n" | ./bin/13sql
+```
 
-### 3.5 Transaction Management
+Start the interactive REPL:
 
-* Implements **ACID guarantees**:
+```sh
+./bin/13sql
+```
 
-  * **Atomicity:** Transactions are all-or-nothing.
-  * **Consistency:** Database remains valid after transactions.
-  * **Isolation:** Concurrent transactions do not interfere.
-  * **Durability:** Committed transactions survive crashes.
+Flags:
 
-### 3.6 SQL Parser, AST, Planner & Optimizer
+- `-h`, `--help`: print usage and exit
+- `-V`, `--version`: print version and exit
+- `-v`, `--verbose`: print source line, tokens, and AST for each statement (requires a file or piped stdin)
 
-* Converts SQL queries into **abstract syntax trees (ASTs)**.
-* Generates **execution plans** using available indexes and statistics.
-* Optimizes join order and access paths for efficiency.
+## Example
 
-### 3.7 Executor & Catalog/Metadata
+```sql
+CREATE TABLE users (id INT, name VARCHAR, score FLOAT64, active BOOL);
+SHOW TABLES;
+SHOW TABLE users;
+INSERT INTO users VALUES (1, 'Alice', 95.5, true);
+INSERT INTO users VALUES (2, 'Bob', 80.0, false);
+UPDATE users SET score = 88.25, active = true WHERE id = 2;
+SELECT id, name, score FROM users WHERE active = true AND id >= 1;
+ALTER TABLE users ADD COLUMN age INT32;
+ALTER TABLE users DROP COLUMN score;
+DELETE FROM users WHERE id = 2;
+SELECT * FROM users;
+```
 
-* Executes query plans by interacting with the storage engine.
-* Catalog stores schema information: tables, columns, indexes, and constraints.
-* Handles data modification and retrieval using indexed and heap pages.
+## Repository layout
 
----
+- `src/main.cpp`: CLI flags, file/stdin runner, and interactive REPL (calls `db::Database` and `QueryRenderer`)
+- `src/include/database.hpp` and `src/backend/database.cpp`: `db::Database` facade and `db::` namespace aliases (`db::catalog`, `db::planner`, `db::executor`, `db::storage::pager`)
+- `src/cli/`: line editing and history (`linenoise.c`)
+- `src/parser/`: splitter, tokenizer, AST definitions, and parser
+- `src/planner/`: AST-to-plan translation, type parsing, and predicate extraction
+- `src/backend/executor/`: executor operators, `page_ops.hpp`, portal, and result renderer
+- `src/backend/storage/pager/`: 4 KB page file I/O
+- `src/storage_engine/`: row binary serialization, slotted-page class, and buffer pool
+- `src/include/`: public headers for catalog, planner, executor, pager, database, and `13sql.hpp`
+- `src/index/`: placeholder for indexing
+- `tests/`: unit tests (`test_engine.cpp`, `test_buffer_pool.cpp`, `test_query_renderer.cpp`, `PAGER_TEST/test_pager.cpp`), parser tests (`test_parser.py`), SQL scripts, and stress-test generator
+- `docs/`: design and module documentation
+- `.github/workflows/`: CI and release workflows
 
-## 4. Data Model
+## Documentation
 
-* **Database File:** Single file containing:
+- [Executor](docs/executor.md)
+- [Parser pipeline](src/parser/README.md)
+- [Parsing notes](docs/parsing.md)
+- [Storage engine](docs/storage_engine.md)
+- [Indexing (B, B+ Trees)](<docs/indexing(B, B+ Trees).md>)
+- [Transaction manager](docs/transaction_manager.md)
+- [Write-ahead log](docs/write_ahead_log.md)
 
-  * User table pages
-  * Index pages
-  * Catalog / schema metadata
-* **Pages:** Fixed-size units containing rows or index nodes.
-* **WAL File:** Separate append-only log for transactional durability.
-* **Catalog / Metadata:** System tables describing structure and indexes.
+## License
 
----
-
-## 5. Technology & Design Principles
-
-* **Language:** ANSI C (primary implementation)
-* **Design:** Minimal, self-contained, portable
-* **Page-Based Storage:** Database operations occur at the page level
-* **Separation of Concerns:** Each subsystem has a clear responsibility
-* **Durability First:** WAL guarantees that no committed data is lost
-* **Single-File Storage:** Simplifies deployment, backup, and portability
-
----
-
-## 6. Research & Learning Resources
-
-* Official SQLite Documentation: [https://sqlite.org/docs.html](https://sqlite.org/docs.html)
-* SQLite Internals Overview: [https://sqlite.org/internals.html](https://sqlite.org/internals.html)
-* *Database System Concepts* – Silberschatz et al.
-* *Designing Data-Intensive Applications* – Martin Kleppmann
-
----
-
-## 7. Use Cases
-
-* Mobile applications (iOS, Android)
-* Embedded systems (IoT devices, appliances)
-* Desktop applications (Electron, VSCode extensions)
-* Web browsers and offline-first applications
-* Unit-testing and lightweight storage for small-to-medium datasets
-
----
-
-## 8. Contribution Guidelines
-
-13SQL is primarily maintained by its original authors, but for educational or research purposes:
-
-* Study the architecture and modular components
-* Use the **docs/** and **diagrams/** directories for internal team research
-* Follow **page-based and transaction-safe design** principles
-* Propose changes with clear reasoning and diagrammatic explanation
-
----
-
-## 9. Conclusion
-
-13SQL represents a **robust example of a minimal, high-integrity SQL database engine**.
-Its simplicity, portability, and ACID compliance make it an ideal subject for **systems-level study, embedded use, and research on database internals**.
+MIT. See [LICENSE](LICENSE).

@@ -1,145 +1,204 @@
-- Author: Zakariae Tafjouti aka `x86byte`.
-- last Updated: `Jan 24 2026` 
----
-# SQL Executor, Catalog & User Table Storage
+# Executor
 
-Welcome to the **Execution Layer**—the heart and muscle of our custom SQL Database. While other parts of the engine handle parsing and optimization, this layer is where "The Plan" becomes "The Reality." 
+Author: Zakariae Tafjouti (`x86byte`)
 
-Our mission is to turn abstract query instructions into fast, reliable data operations.
+This document describes the execution layer as implemented in 13SQL.
 
----
+## Scope
 
-## Architectural Flow
-The Executor is the orchestrator. It sits between the **Metadata (Catalog)** and the **Raw Data (Storage)**.
+The execution layer runs beneath the `db::Database` facade and sits between the planner and the pager:
 
-```text
-       ┌──────────────────────────┐
-       │      SYSTEM CATALOG      │
-       │  (Schema, Types, Offsets)│
-       └─────────────┬────────────┘
-                     │
-            (1) Metadata Lookup
-          (Gets table structure)
-                     │
-                     ▼
-       ┌──────────────────────────┐             (2) Fetch Real Rows
-       │        EXECUTOR          │ <────────── (Reads raw data)
-       │ ──────────────────────── │             ┌───────────────────┐
-       │  [ Execution Operators ] │             │ USER TABLE STORAGE│
-       │  - Scan    - Insert      │             │  (Raw Data/Bytes) │
-       │  - Update  - Delete      │             └───────────────────┘
-       └─────────────┬────────────┘
-                     │
-            (3) Apply Logic
-          (Calculations & Filtering)
-                     │
-                     ▼
-       ┌──────────────────────────┐
-       │      QUERY RESULTS       │
-       │   (Rows to the User)     │
-       └──────────────────────────┘
-```
+`parser -> planner -> portal -> executor -> query_renderer`
 
-*   [Diagram Link of the Architectural Flow](https://miro.com/diagramming/online/board/uXjVGLELeN8=/?boardAccessToken=kUdzUHG9yO5kdhsB8jQaCmiXl9MISIkt)
+It owns:
 
----
+- Executing physical plan nodes produced by `planner::QueryPlanner`
+- Translating catalog schemas and string literals into storage-engine types
+- Reading and writing 4 KB slotted pages through `pager::Pager`
+- Evaluating `WHERE` predicates and applying column projection
+- Rewriting table pages during `ALTER TABLE` schema evolution
+- Managing query lifecycle through `portal::Portal`
+- Printing `QueryResult` values to stdout via `QueryRenderer`
 
-## 1. The Catalog (Metadata Management)
-The Executor is "blind" without the Catalog. The Catalog is our database’s dictionary.
+It does not handle parsing, planning, optimization, buffer pool caching, transactions, locking, WAL, or index scans.
 
-*   **Design:** We define what a table is (Names, IDs), what columns it has, and what indexes exist.
-*   **Metadata Lookup:** Before the Executor can read a row, it asks the Catalog:
-    *   *"What is the data type of column 'age'?"*
-    *   *"At what byte offset does the 'username' start in the raw row?"*
-*   **Storage:** We store these definitions in specialized **System Tables**, ensuring the schema survives a database restart.
+## Source files
 
----
+- `src/include/database.hpp` and `src/backend/database.cpp`: `db::Database` public API and `db::executor` alias for `::executar`
+- `src/include/executor/executor.hpp` and `src/backend/executor/executor.cpp`: `executar::QueryResult` and `executar::Executor`
+- `src/backend/executor/page_ops.hpp`: raw-buffer slotted-page helpers and row size/free helpers
+- `src/include/executor/portal.hpp` and `src/backend/executor/portal.cpp`: `portal::Portal` lifecycle wrapper
+- `src/include/executor/query_renderer.hpp` and `src/backend/executor/query_renderer.cpp`: stdout formatter
 
-## 2. The Executor (The Runtime Engine)
-The Executor implements the **Operators**—the functional units of SQL.
+Note: the underlying namespace is `executar` and is also exposed as `db::executor` through `src/include/database.hpp`.
 
-### Execution Operators
-We implement the "Big Four" and more:
-*   **Scan:** Sequentially reading through a table or using an Index.
-*   **Insert:** Adding new data while validating types.
-*   **Update/Delete:** Modifying existing records.
-*   **Row-Level Interaction:** We don't just move files; we manipulate **Tuples** (rows) inside memory buffers provided by the storage engine.
+## Core types
 
-### Index Maintenance
-When data changes, the Executor is responsible for "The Sync." If you `UPDATE` a user's name, the Executor must immediately tell the **Index Storage** to update the B-Tree so searches stay accurate.
+### `executar::QueryResult`
 
----
+Holds the output of a single execution:
 
-## Deep Dive: Execution Examples
+- `column_names`: `std::vector<std::string>`
+- `rows`: `std::vector<std::vector<ColumnValue>>`
 
-### Example A: The Sequential Scan (`SELECT * FROM users`)
-1.  **Lookup:** Executor asks Catalog: "How wide is a `users` row?" (e.g., 64 bytes).
-2.  **Request:** Executor tells Storage Engine: "Give me every 64-byte block from the `users` file."
-3.  **Output:** Executor formats these bytes into a result set for the user.
+`QueryResult` is move-only (copy constructor and copy assignment are deleted). Its destructor iterates over every cell in `rows` and calls `delete[]` on any non-null `DATA_TYPE::VARCHAR` buffer.
 
-### Example B: Expression Calculation (`SELECT a + b`)
-How do we handle math?
-1.  **Plan:** The Executor receives an expression tree for `Add(Column_A, Column_B)`.
-2.  **Mapping:** It uses the Catalog to find that `a` is at offset 0 and `b` is at offset 4.
-3.  **Execution:**
-    *   For every row, it extracts the 4 bytes from offset 0 and 4.
-    *   It performs the **Arithmetic Logic** in CPU memory.
-    *   It produces a new "virtual" column for the result.
+### `executar::Executor`
 
+Constructed with `catalog::Catalog* catalog` and `const std::string& data_dir`.
 
----
+Internal state:
 
-## How the Executor Processes Logic (Examples)
+- `catalog_`: non-owning pointer used for schema lookups, `CREATE TABLE`, and `UpdateTableSchema`
+- `data_dir_`: directory containing table data files
+- `pagers_`: `std::map<std::string, std::unique_ptr<pager::Pager>>`, lazily opened on first access per table at `<data_dir>/<table_name>.db` and kept open for the lifetime of the executor
 
-The Executor doesn't understand "SQL text." It understands **Operators** and **Iterators**. Here is how it handles common scenarios:
+`Execute(planner::AbstractPlanNode* plan)` dispatches on `plan->GetType()`:
 
-### 1. Filtering Logic (`WHERE` Clause)
-**SQL:** `SELECT name FROM users WHERE age > 18;`
+- `PlanNodeType::PROJECT` -> `ExecuteProject`
+- `PlanNodeType::INSERT` -> `ExecuteInsert`
+- `PlanNodeType::CREATE_TABLE` -> `ExecuteCreateTable`
+- `PlanNodeType::SHOW` -> `ExecuteShow`
+- `PlanNodeType::DELETE` -> `ExecuteDelete`
+- `PlanNodeType::UPDATE` -> `ExecuteUpdate`
+- `PlanNodeType::ALTER_TABLE` -> `ExecuteAlterTable`
 
-**Executor Internal Logic:**
-The `Filter` operator wraps a `Scan` operator. For every row pulled from storage, it performs this check:
-```C
-    for(auto row : table_scan)
-    {
-        auto age_value = row.get_field(8, "INT");
-        if (age_value > 18)
-            return row;
-        else
-            continue;
-    }
-```
+Any other node type throws `std::runtime_error`. `SEQ_SCAN` is only executed as the child of a `PROJECT` node.
 
-### 2. Calculation Logic (`Arithmetic`)
-**SQL:** `SELECT name, salary * 1.1 AS bonus FROM employees;`
+### `portal::Portal`
 
-**Executor Internal Logic:**
-The `Projection` operator calculates new values on the fly:
-```C
-    auto row = child_operator.next();
-    size_t base_salary = row.get_field(12);
-    return (base_salary * 1.1);
-```
+Wraps execution in three states (`PortalState::READY`, `PortalState::RUNNING`, `PortalState::DONE`):
 
----
+- `Start(std::unique_ptr<planner::AbstractPlanNode> plan)`: takes ownership of the plan and sets state to `READY`
+- `Run(executar::Executor& executor, executar::QueryResult& result)`: throws if no plan is set, calls `executor.Execute(plan_.get())`, sets state to `RUNNING`, immediately calls `Close()`, and returns `false`
+- `Close()`: releases the plan via `reset()` and sets state to `DONE`
 
-## Interfaces & Control
-The Executor doesn't act alone. It has three primary connection points:
+Cursor pagination is not implemented yet; `Run()` materializes the full result in one call.
 
-1.  **Execution Plan Consumer:** It takes the "Plan Tree" from the Optimizer. It doesn't question the plan; it just executes it.
-2.  **Storage & Index Engine:** It uses a standard API to talk to the disk. It doesn't care *how* bytes are saved, only *that* they are saved.
-3.  **Transaction Manager:** **CRITICAL.** The Executor must respect "Isolations." It asks: *"Can I see this row?"* or *"Am I allowed to lock this table for writing?"*
+### `QueryRenderer`
 
----
+Static helper `QueryRenderer::render(const executar::QueryResult& result)`:
 
-## Deliverables
-Our progress is measured by these three items:
-*   **Design Document:** Technical specs for the Catalog layout and Operator logic.
-*   **Flow Diagrams:** Visual maps of how data moves from a file to a result set.
-*   **Resolution Examples:** Step-by-step guides showing how we turn `Table.Column` into `Memory_Address`.
+- Prints `(empty set)` if `column_names` is empty
+- Converts each cell to a string (`INT32` via `std::to_string`, `FLOAT64` via `std::to_string`, `BOOL` as `"true"` or `"false"`, `VARCHAR` from `(str, size)` or `""` if null, fallback `"NULL"`)
+- Computes column widths across headers and valid rows, then prints header row, `-+-` divider, and data rows separated by ` | `
+- Prints `(0 rows in set)` if `rows` is empty
+- Logs `[Runtime Error] Mismatched column count.` to `stderr` and skips any row whose size differs from `column_names.size()`
 
----
+## Operators
 
-> **Developer Note:** The goal is separation of concerns. The Catalog knows **WHAT**, the Storage knows **WHERE**, and the Executor knows **HOW**. By building it this way, we ensure our database is modular and fast.
+### `ExecuteProject` and `ExecuteSeqScan`
 
----
-**Build status:** In Research Phase | **Target:** Custom SQL Engine
+1. `ExecuteProject` reads `plan->GetChildAt(0)` and throws if null or not `PlanNodeType::SEQ_SCAN`.
+2. `ExecuteSeqScan` copies projected column names into `result.column_names`.
+3. It loads the table schema, builds the storage schema, opens the table pager, and resolves all projected column indices before scanning (so an unknown column fails immediately with no partial allocations).
+4. For each `page_id` from `0` to `pager.page_count() - 1`:
+   - Reads the 4 KB page into a stack buffer and skips pages where `magic != PAGE_MAGIC` (`0x13514C`).
+   - Iterates over live slots (`slot.offsetAndFlag & FLAG_MASK`).
+   - Deserializes the row with `deserializeRow`.
+   - Evaluates `WHERE` predicates if present; on mismatch or exception, calls `FreeValues` before moving on or rethrowing.
+   - Deep-copies each projected column via `CloneColumnValue`, frees the full deserialized row, and appends `projected_row` to `result.rows`.
+
+### `ExecuteInsert`
+
+1. Loads the catalog schema, builds the storage schema, and opens the table pager.
+2. For each row in `plan->GetRawValues()`:
+   - Checks column count against the schema.
+   - Validates `VARCHAR` length against `col.size` and converts each literal via `StringToColumnValue` (freeing already-allocated `VARCHAR` buffers on error).
+   - Computes serialized byte size via `GetRowSerializedSize` and checks it fits inside one 4 KB page (`size + sizeof(Slot) + sizeof(PageHeader) <= PAGE_SIZE`).
+   - Serializes into a `PAGE_SIZE` buffer via `serializeRow` and frees the temporary `ColumnValue` vector.
+   - Calls `AppendSerializedRow`, which appends to the last page if initialized and large enough, or allocates and initializes a new page.
+3. Returns `rows_inserted` (`INT32`).
+
+### `ExecuteCreateTable`
+
+1. Calls `catalog_->CreateTable(table_name, columns)`. With `DiskCatalog`, writes `<data_dir>/<table_name>.schema` and caches it; throws if the table already exists.
+2. Returns a single-column (`success`), single-row `VARCHAR` result with `"table '<name>' created"`, heap-allocated to the exact message length.
+
+### `ExecuteShow`
+
+- `IsShowTables() == true`: returns one column (`Table Name`) populated from `catalog_->GetTableNames()`.
+- Otherwise: loads the table schema and returns three `VARCHAR` columns (`Column Name`, `Type`, `Size`).
+
+### `ExecuteDelete`
+
+1. Iterates all pages with `PAGE_MAGIC`.
+2. Deserializes each live slot, evaluates predicates (or deletes every live row when no predicates exist), and frees the deserialized values.
+3. Clears `FLAG_MASK` (`slot.offsetAndFlag &= ~FLAG_MASK`) for matching slots (logical/lazy delete), marks the page dirty, and writes each modified page once.
+4. Returns `rows_deleted` (`INT32`).
+
+### `ExecuteUpdate`
+
+1. Resolves every `SET` assignment column against the schema and validates/converts every literal upfront before modifying any page. Rejects unknown columns, non-string literals assigned to `VARCHAR`, oversized `VARCHAR` values, and invalid numeric/boolean literals.
+2. Scans all pages with `PAGE_MAGIC`. For each matching live row:
+   - Replaces assigned columns (freeing overwritten `VARCHAR` buffers) while leaving all other columns unchanged.
+   - Serializes the updated row and frees the temporary values.
+   - If `new_size <= slot.size`, overwrites the payload in place and updates `slot.size`.
+   - If the row grew (`new_size > slot.size`), clears `FLAG_MASK` on the old slot and queues the serialized row in `relocated_rows` so the scan never revisits a newly appended row.
+3. Writes dirty pages back during the scan, then inserts all queued rows via `AppendSerializedRow`.
+4. Returns `rows_updated` (`INT32`).
+
+### `ExecuteAlterTable`
+
+1. Validates the operation against the current catalog schema (`ADD_COLUMN` rejects duplicates; `DROP_COLUMN` rejects missing columns and dropping the last remaining column).
+2. Builds `new_cat_schema` and `new_storage`.
+3. Reads every live row across all existing pages using `old_storage`:
+   - `ADD_COLUMN`: appends `DefaultColumnValue(type)` (`0`, `0.0`, `false`, or `""`).
+   - `DROP_COLUMN`: omits the dropped column (freeing its buffer if `VARCHAR`).
+   - Re-serializes into fresh 4 KB page buffers (`InitPageHeader` + `InsertRowIntoPage`).
+4. Writes all new pages starting at page 0 and zeroes any trailing stale pages above `new_pages.size() - 1` so future scans skip them cleanly.
+5. Calls `catalog_->UpdateTableSchema(table_name, new_cols)`. `DiskCatalog` writes `<table_name>.schema.tmp` and renames it over `<table_name>.schema`.
+6. Returns `success` (`"table '<name>' altered"`).
+
+## Type conversion and schema mapping
+
+`BuildStorageSchema` maps catalog types to storage types:
+
+- `catalog::DataType::INT32` -> `DATA_TYPE::INT32`
+- `catalog::DataType::FLOAT64` -> `DATA_TYPE::FLOAT64`
+- `catalog::DataType::VARCHAR` -> `DATA_TYPE::VARCHAR` (`max_size = static_cast<uint16_t>(col.size)`)
+- `catalog::DataType::BOOLEAN` -> `DATA_TYPE::BOOL`
+
+`StringToColumnValue` parses insert and update literals:
+
+- `INT32`: `std::stoi` with full-string consumption check (`pos == str.size()`)
+- `FLOAT64`: `std::stod` with full-string check and `std::isfinite`
+- `VARCHAR`: heap-allocates `len + 1` bytes, copies `str`, and null-terminates
+- `BOOLEAN`: case-insensitive `"true"`/`"1"` and `"false"`/`"0"`
+
+## Predicate evaluation
+
+`EvaluatePredicate` evaluates a conjunction (`AND`) of `planner::PredicateInfo` entries and short-circuits on the first `false`.
+
+- `INT32`: `std::stoi` with full-string check; supports `=`, `!=`, `<`, `<=`, `>`, `>=`
+- `FLOAT64`: `std::stod` with full-string and `std::isfinite` checks; supports `=`, `!=`, `<`, `<=`, `>`, `>=`
+- `BOOL`: case-insensitive `"true"`/`"1"` and `"false"`/`"0"`; supports `=` and `!=`
+- `VARCHAR`: requires `is_string_literal == true`; `std::string::compare`; supports `=`, `!=`, `<`, `<=`, `>`, `>=`
+
+`ExtractPredicates` in `src/planner/query_planner.cpp` flips comparison operators when a literal appears on the left-hand side (`10 < id` becomes `id > 10`) and throws if a `WHERE` clause cannot be parsed as `column OP literal` (or `AND` conjunctions of those).
+
+## Page layout and `page_ops.hpp`
+
+Pages are 4096 bytes (`PAGE_SIZE = 0x1000`). Valid executor pages begin with `PAGE_MAGIC = 0x13514C`.
+
+`PageHeader` at offset 0 stores `magic`, `header_version` (`1`), `flags` (`0`), `page_id`, `table_id` (`0`), `slot_end_offset`, and `data_free_start_offset`. Slots grow forward from `sizeof(PageHeader)`; each `Slot` holds `offsetAndFlag` (bit 15 = `FLAG_MASK = 0x8000`, bits 0..14 = `OFFSET_MASK = 0x7FFF`) and `size` (`uint16_t`). Row payloads grow backward from `PAGE_SIZE`.
+
+Rows are packed sequentially by `serializeRow` (`src/storage_engine/row_storage.cpp`) in native endianness with no padding or null bitmap. `INT32` is 4 bytes, `FLOAT64` is 8 bytes, `BOOL` is 1 byte, and `VARCHAR` is a `uint16_t` byte length followed by raw bytes.
+
+`page_ops.hpp` provides `GetRowSerializedSize`, `FreeValues`, `InitPageHeader`, `IsPageInitialized`, `GetPageFreeSpace`, `InsertRowIntoPage`, and `GetValidRows`.
+
+## Memory ownership
+
+- `deserializeRow` heap-allocates `char[len + 1]` for every `VARCHAR` column.
+- `ExecuteSeqScan`, `ExecuteInsert`, `ExecuteUpdate`, `ExecuteDelete`, and `ExecuteAlterTable` call `FreeValues` (or per-value `delete[]`) on both normal and exception paths.
+- `QueryResult::~QueryResult` releases all remaining `VARCHAR` buffers returned to callers.
+
+## Known limitations
+
+- `BufferPool` is not wired into `Executor`; page I/O goes directly through `pager::Pager`.
+- `page_ops.hpp` duplicates slotted-page logic alongside the `Page` class in `src/storage_engine/row_storage_format.cpp`.
+- `AppendSerializedRow` only inspects the last page (`page_count - 1`). Free space from deleted or relocated slots on earlier pages is not reclaimed until an `ALTER TABLE` rewrite occurs; there is no standalone `VACUUM`.
+- `ExecuteAlterTable` buffers rewritten pages in memory before writing them back and does not truncate the underlying `.db` file (trailing stale pages are zeroed).
+- `WHERE` supports flat `AND` conjunctions of `column OP literal` only (no `OR`, `NOT`, parentheses, arithmetic expressions, or column-to-column comparisons).
+- `ExecuteUpdate` and `ExecuteDelete` are not wrapped in transactions; if an error occurs mid-statement after earlier pages were written, prior page writes remain on disk.
+- No `DROP TABLE`, `EXPLAIN`, `JOIN`, `ORDER BY`, `LIMIT`, aggregation, concurrency control, WAL, or indexes.
