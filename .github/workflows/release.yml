@@ -1,0 +1,67 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag (for example, v0.1.0)
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build and publish release
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve tag
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          tag="${INPUT_TAG:-$GITHUB_REF_NAME}"
+          if [ -z "$tag" ]; then
+            echo "No release tag resolved." >&2
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Build release binary and static library
+        run: make -j"$(nproc)" all lib
+
+      - name: Run test suite
+        run: make test
+
+      - name: Package release archive
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          pkg_name="13sql-${TAG}-linux-x86_64"
+          stage="dist/${pkg_name}"
+          mkdir -p "$stage"
+          make install PREFIX="$PWD/$stage"
+          cp LICENSE README.md "$stage/"
+          tar -C dist -czf "dist/${pkg_name}.tar.gz" "$pkg_name"
+          (cd dist && sha256sum "${pkg_name}.tar.gz" > "${pkg_name}.tar.gz.sha256")
+          rm -rf "$stage"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          assets=(dist/*.tar.gz dist/*.tar.gz.sha256)
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${assets[@]}" --clobber
+          else
+            gh release create "$TAG" "${assets[@]}" --title "13SQL $TAG" --generate-notes
+          fi

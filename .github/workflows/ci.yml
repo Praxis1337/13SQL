@@ -1,0 +1,70 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: Build and test (${{ matrix.compiler }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - compiler: gcc
+            cc: gcc
+            cxx: g++
+          - compiler: clang
+            cc: clang
+            cxx: clang++
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install toolchain
+        if: matrix.compiler == 'clang'
+        run: |
+          if ! command -v clang++ >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y clang
+          fi
+
+      - name: Build release binary and static library
+        run: make -j"$(nproc)" CC="${{ matrix.cc }}" CXX="${{ matrix.cxx }}" all lib
+
+      - name: Build debug binary (ASan + UBSan)
+        run: make -j"$(nproc)" CC="${{ matrix.cc }}" CXX="${{ matrix.cxx }}" debug
+
+      - name: Run unit and SQL smoke tests
+        run: make CC="${{ matrix.cc }}" CXX="${{ matrix.cxx }}" test
+
+      - name: Run stress test with ASan and UBSan
+        run: |
+          tmpdir=$(mktemp -d)
+          trap 'rm -rf "$tmpdir"' EXIT
+          (cd "$tmpdir" && "$GITHUB_WORKSPACE/bin/13sql-debug" "$GITHUB_WORKSPACE/tests/big_table_test.sql" >/dev/null)
+
+      - name: Verify install and uninstall
+        run: |
+          prefix=$(mktemp -d)
+          trap 'rm -rf "$prefix"' EXIT
+          make CC="${{ matrix.cc }}" CXX="${{ matrix.cxx }}" install PREFIX="$prefix"
+          test -x "$prefix/bin/13sql"
+          test -f "$prefix/lib/lib13sql.a"
+          test -f "$prefix/include/13sql/include/13sql.hpp"
+          make uninstall PREFIX="$prefix"
+          test ! -e "$prefix/bin/13sql"
+          test ! -e "$prefix/lib/lib13sql.a"
+          test ! -e "$prefix/include/13sql"
