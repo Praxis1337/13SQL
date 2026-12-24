@@ -1,16 +1,32 @@
-PROJECT_MAP.md
+# Build artifacts
 build/
 bin/
+dist/
 *.o
+*.d
 *.a
 *.so
-.vscode/
-*.pyc
-__pycache__/
-*.d
-*/a.out
+*.out
 a.out
-/data
-*/*a.out
-GIT-CONTRIBUTION.md
+test_renderer
+tests/PAGER_TEST/test_pager
+
+# Runtime data and REPL history
 data/
+*.db
+*.schema
+.13sql_history
+
+# Python
+__pycache__/
+*.pyc
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Local notes
+PROJECT_MAP.md
+GIT-CONTRIBUTION.md
