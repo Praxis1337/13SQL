@@ -47,12 +47,21 @@ std::vector<Token> tokenize(const std::string& input) {
 			continue;
 		}
 
-		/* --- Integer literal --- */
+		/* --- Integer or float literal --- */
 		if (std::isdigit(static_cast<unsigned char>(c))) {
-			std::size_t start = i;
+			std::size_t start    = i;
+			bool        is_float = false;
 			while (i < input.size() && std::isdigit(static_cast<unsigned char>(input[i])))
 				++i;
-			tokens.push_back({TOKEN_LITERAL_INT, input.substr(start, i - start)});
+			if (i + 1 < input.size() && input[i] == '.' &&
+			    std::isdigit(static_cast<unsigned char>(input[i + 1]))) {
+				is_float = true;
+				++i;
+				while (i < input.size() && std::isdigit(static_cast<unsigned char>(input[i])))
+					++i;
+			}
+			tokens.push_back(
+			    {is_float ? TOKEN_LITERAL_FLOAT : TOKEN_LITERAL_INT, input.substr(start, i - start)});
 			continue;
 		}
 

@@ -167,9 +167,21 @@ static SqlCommand ast_to_command(AstNodePtr ast, std::vector<Token> tokens, int 
 				throw SqlError(SQL_ERROR_UNSUPPORTED, line,
 				               "MVP INSERT only supports literal values.");
 			const auto& L = ast_cast<AstLiteral>(*vp);
-			SqlLiteral  lit;
-			lit.tag   = (L.tag == AstLiteral::Tag::INTEGER) ? SqlLiteral::LIT_INTEGER
-			                                                : SqlLiteral::LIT_STRING;
+			SqlLiteral lit;
+			switch (L.tag) {
+			case AstLiteral::Tag::INTEGER:
+				lit.tag = SqlLiteral::LIT_INTEGER;
+				break;
+			case AstLiteral::Tag::FLOAT:
+				lit.tag = SqlLiteral::LIT_FLOAT;
+				break;
+			case AstLiteral::Tag::BOOL:
+				lit.tag = SqlLiteral::LIT_BOOL;
+				break;
+			case AstLiteral::Tag::STRING:
+				lit.tag = SqlLiteral::LIT_STRING;
+				break;
+			}
 			lit.value = L.value;
 			ic.values.push_back(std::move(lit));
 		}
@@ -196,6 +208,26 @@ static SqlCommand ast_to_command(AstNodePtr ast, std::vector<Token> tokens, int 
 		sc.table_name  = n.table_name;
 		cmd.kind       = SQL_SHOW;
 		cmd.data       = std::move(sc);
+		break;
+	}
+	case AstNodeKind::STMT_DELETE: {
+		const auto& n = ast_cast<AstDeleteStmt>(*cmd.ast);
+		cmd.kind      = SQL_DELETE;
+		cmd.data      = DeleteCmd{n.table_name};
+		break;
+	}
+	case AstNodeKind::STMT_UPDATE: {
+		const auto& n = ast_cast<AstUpdateStmt>(*cmd.ast);
+		cmd.kind      = SQL_UPDATE;
+		cmd.data      = UpdateCmd{n.table_name};
+		break;
+	}
+	case AstNodeKind::STMT_ALTER_TABLE: {
+		const auto& n = ast_cast<AstAlterTableStmt>(*cmd.ast);
+		cmd.kind      = SQL_ALTER_TABLE;
+		cmd.data      = AlterTableCmd{
+            n.table_name, n.operation == AstAlterTableStmt::Operation::ADD_COLUMN,
+            n.column_name, n.column_type};
 		break;
 	}
 	default:

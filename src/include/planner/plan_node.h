@@ -14,7 +14,18 @@ namespace planner
 {
 	enum class PlanNodeType 
 	{
-		SEQ_SCAN, PROJECT, INSERT, CREATE_TABLE, SHOW, DELETE
+		SEQ_SCAN, PROJECT, INSERT, CREATE_TABLE, SHOW, DELETE, UPDATE, ALTER_TABLE
+	};
+
+	struct UpdateAssignment {
+		string column_name;
+		string literal_value;
+		bool   is_string_literal;
+	};
+
+	enum class AlterOperation {
+		ADD_COLUMN,
+		DROP_COLUMN
 	};
 
 	/*
@@ -183,17 +194,67 @@ namespace planner
 	public:
 		DeletePlanNode(const catalog::Schema* output_schema, string table_name)
 			: AbstractPlanNode(PlanNodeType::DELETE, output_schema),
-			table_name_(move(table_name)) {}
+			table_name_(std::move(table_name)) {}
 
 		const string& GetTableName() const { return table_name_; }
 
 		void SetPredicates(vector<PredicateInfo> predicates) {
-			predicates_ = move(predicates);
+			predicates_ = std::move(predicates);
 		}
 
 		const vector<PredicateInfo>& GetPredicates() const { return predicates_; }
 
 		bool HasPredicates() const { return !predicates_.empty(); }
+	};
+
+	class UpdatePlanNode : public AbstractPlanNode {
+	private:
+		string                   table_name_;
+		vector<UpdateAssignment> assignments_;
+		vector<PredicateInfo>    predicates_;
+
+	public:
+		UpdatePlanNode(const catalog::Schema* output_schema, string table_name,
+		               vector<UpdateAssignment> assignments)
+		    : AbstractPlanNode(PlanNodeType::UPDATE, output_schema),
+		      table_name_(std::move(table_name)),
+		      assignments_(std::move(assignments)) {}
+
+		const string& GetTableName() const { return table_name_; }
+		const vector<UpdateAssignment>& GetAssignments() const { return assignments_; }
+
+		void SetPredicates(vector<PredicateInfo> predicates) {
+			predicates_ = std::move(predicates);
+		}
+
+		const vector<PredicateInfo>& GetPredicates() const { return predicates_; }
+		bool HasPredicates() const { return !predicates_.empty(); }
+	};
+
+	class AlterTablePlanNode : public AbstractPlanNode {
+	private:
+		string            table_name_;
+		AlterOperation    operation_;
+		string            column_name_;
+		catalog::DataType column_type_;
+		uint32_t          column_size_;
+
+	public:
+		AlterTablePlanNode(string table_name, AlterOperation operation, string column_name,
+		                   catalog::DataType column_type = catalog::DataType::INT32,
+		                   uint32_t column_size          = 0)
+		    : AbstractPlanNode(PlanNodeType::ALTER_TABLE, nullptr),
+		      table_name_(std::move(table_name)),
+		      operation_(operation),
+		      column_name_(std::move(column_name)),
+		      column_type_(column_type),
+		      column_size_(column_size) {}
+
+		const string&     GetTableName() const { return table_name_; }
+		AlterOperation    GetOperation() const { return operation_; }
+		const string&     GetColumnName() const { return column_name_; }
+		catalog::DataType GetColumnType() const { return column_type_; }
+		uint32_t          GetColumnSize() const { return column_size_; }
 	};
 
 } // namespace planner

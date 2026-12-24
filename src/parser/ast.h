@@ -23,13 +23,13 @@
  * Future: LIT_FLOAT, LIT_BOOL, LIT_NULL, LIT_BLOB.
  * -------------------------------------------------------------------------*/
 struct SqlLiteral {
-	enum Tag { LIT_INTEGER, LIT_STRING } tag;
+	enum Tag { LIT_INTEGER, LIT_FLOAT, LIT_BOOL, LIT_STRING } tag;
 	std::string value; /* parsed text: "42" for ints, unquoted content for strings */
 };
 
 /* ---------------------------------------------------------------------------
  * CREATE TABLE <name>;
- * Future: column definitions, IF NOT EXISTS, PRIMARY/FOREIGN KEY.
+ * Future: IF NOT EXISTS, PRIMARY/FOREIGN KEY.
  * -------------------------------------------------------------------------*/
 struct CreateTableCmd {
 	std::string table_name;
@@ -45,12 +45,11 @@ struct InsertCmd {
 };
 
 /* ---------------------------------------------------------------------------
- * SELECT * FROM <name>;
- * Future: column/expression list, WHERE, JOIN, ORDER BY, LIMIT/OFFSET.
+ * SELECT ... FROM <name> [WHERE ...];
  * -------------------------------------------------------------------------*/
 struct SelectCmd {
 	std::string table_name;
-	bool        select_all; /* true for SELECT *, false once column lists are added */
+	bool        select_all; /* true for SELECT *, false for explicit column lists */
 };
 
 /* ---------------------------------------------------------------------------
@@ -62,17 +61,43 @@ struct ShowCmd {
 };
 
 /* ---------------------------------------------------------------------------
+ * DELETE FROM <name> [WHERE ...];
+ * -------------------------------------------------------------------------*/
+struct DeleteCmd {
+	std::string table_name;
+};
+
+/* ---------------------------------------------------------------------------
+ * UPDATE <name> SET col = val [, ...] [WHERE ...];
+ * -------------------------------------------------------------------------*/
+struct UpdateCmd {
+	std::string table_name;
+};
+
+/* ---------------------------------------------------------------------------
+ * ALTER TABLE <name> ADD|DROP [COLUMN] col [type];
+ * -------------------------------------------------------------------------*/
+struct AlterTableCmd {
+	std::string table_name;
+	bool        is_add;
+	std::string column_name;
+	std::string column_type;
+};
+
+/* ---------------------------------------------------------------------------
  * Top-level command — contract between parser and executor.
  * `kind` discriminates the active variant inside `data`.
  * `tokens` carries the full token stream for downstream stages (AST, debug).
  * -------------------------------------------------------------------------*/
 struct SqlCommand {
-	SqlStatementKind                                             kind;
-	std::variant<CreateTableCmd, InsertCmd, SelectCmd, ShowCmd>  data;
-	std::vector<Token>                                           tokens;
-	int                                                line = 0; /* 1-based source line */
-	std::string                                        source; /* statement text after split/trim (for display) */
-	AstNodePtr                                         ast;    /* typed AST root; nullptr if not built */
+	SqlStatementKind kind;
+	std::variant<CreateTableCmd, InsertCmd, SelectCmd, ShowCmd, DeleteCmd, UpdateCmd,
+	             AlterTableCmd>
+	                   data;
+	std::vector<Token> tokens;
+	int                line = 0; /* 1-based source line */
+	std::string        source;   /* statement text after split/trim (for display) */
+	AstNodePtr         ast;      /* typed AST root; nullptr if not built */
 };
 
 #endif /* AST_H */

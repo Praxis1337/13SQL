@@ -14,11 +14,12 @@ namespace catalog {
 /**
  * Supported physical data types in the storage engine.
  */
-enum class DataType { INT32, VARCHAR, BOOLEAN };
+enum class DataType { INT32, FLOAT64, VARCHAR, BOOLEAN };
 
 inline std::string DataTypeToString(DataType type) {
 	switch (type) {
 		case DataType::INT32: return "INT32";
+		case DataType::FLOAT64: return "FLOAT64";
 		case DataType::VARCHAR: return "VARCHAR";
 		case DataType::BOOLEAN: return "BOOLEAN";
 		default: return "UNKNOWN";
@@ -27,6 +28,7 @@ inline std::string DataTypeToString(DataType type) {
 
 inline DataType StringToDataType(const std::string& str) {
 	if (str == "INT32") return DataType::INT32;
+	if (str == "FLOAT64") return DataType::FLOAT64;
 	if (str == "VARCHAR") return DataType::VARCHAR;
 	if (str == "BOOLEAN") return DataType::BOOLEAN;
 	throw std::runtime_error("Unknown type string: " + str);

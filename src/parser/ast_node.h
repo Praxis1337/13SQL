@@ -129,7 +129,7 @@ const T& ast_cast(const AstNode& node) {
 struct AstLiteral : AstNode {
 	static constexpr AstNodeKind KIND = AstNodeKind::EXPR_LITERAL;
 
-	enum class Tag { INTEGER, STRING } tag;
+	enum class Tag { INTEGER, FLOAT, BOOL, STRING } tag;
 	std::string value; /* raw parsed text */
 
 	AstLiteral(Tag t, std::string v, int ln = 0)
@@ -437,6 +437,23 @@ struct AstDeleteStmt : AstNode {
 	AstNodePtr  where_clause; /* nullptr if no WHERE */
 
 	explicit AstDeleteStmt(int ln = 0) : AstNode(KIND, ln) {}
+};
+
+/* ---------------------------------------------------------------------------
+ * AstAlterTableStmt — ALTER TABLE name ADD|DROP [COLUMN] col [type]
+ * -------------------------------------------------------------------------*/
+struct AstAlterTableStmt : AstNode {
+	static constexpr AstNodeKind KIND = AstNodeKind::STMT_ALTER_TABLE;
+
+	enum class Operation { ADD_COLUMN, DROP_COLUMN };
+
+	std::string table_name;
+	Operation   operation;
+	std::string column_name;
+	std::string column_type;
+
+	explicit AstAlterTableStmt(int ln = 0)
+	    : AstNode(KIND, ln), operation(Operation::ADD_COLUMN) {}
 };
 
 /* ---------------------------------------------------------------------------

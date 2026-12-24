@@ -9,29 +9,52 @@ import subprocess
 import tempfile
 import unittest
 
-BIN = os.path.join(os.path.dirname(__file__), "..", "bin", "13sql")
+BIN = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "bin", "13sql"))
 
 
 def run_sql(sql: str, *, via_file: bool = False) -> subprocess.CompletedProcess:
-    """Feed SQL to the 13sql binary, return the CompletedProcess."""
-    if via_file:
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".sql", delete=False) as f:
-            f.write(sql)
-            f.flush()
-            try:
+    """Feed SQL to the 13sql binary inside an isolated temp dir."""
+    with tempfile.TemporaryDirectory() as workdir:
+        if via_file:
+            with tempfile.NamedTemporaryFile(
+                mode="w", suffix=".sql", dir=workdir, delete=False
+            ) as f:
+                f.write(sql)
+                f.flush()
                 return subprocess.run(
-                    [BIN, f.name], capture_output=True, text=True, timeout=5
+                    [BIN, f.name],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                    cwd=workdir,
                 )
-            finally:
-                os.unlink(f.name)
-    return subprocess.run(
-        [BIN], input=sql, capture_output=True, text=True, timeout=5
-    )
+        return subprocess.run(
+            [BIN],
+            input=sql,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            cwd=workdir,
+        )
 
 
 def output_lines(result: subprocess.CompletedProcess) -> list[str]:
-    """Return non-empty stdout lines."""
-    return [l for l in result.stdout.strip().splitlines() if l]
+    """Return parsed command summary lines from stdout."""
+    prefixes = (
+        "CREATE_TABLE ",
+        "INSERT_INTO ",
+        "SELECT ",
+        "SHOW ",
+        "DELETE FROM ",
+        "UPDATE ",
+        "ALTER_TABLE ",
+        "UNKNOWN_COMMAND",
+    )
+    return [
+        l
+        for l in result.stdout.strip().splitlines()
+        if l.startswith(prefixes)
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -277,13 +300,37 @@ class TestErrors(unittest.TestCase):
         self.assertIn("error", r.stderr.lower())
 
     def test_unsupported_command(self):
-        r = run_sql("UPDATE t SET x = 1;")
+        r = run_sql("EXPLAIN SELECT * FROM t;")
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("error", r.stderr.lower())
 
-    def test_delete_unsupported(self):
-        r = run_sql("DELETE FROM t;")
-        self.assertNotEqual(r.returncode, 0)
+    def test_delete_parsed(self):
+        r = run_sql("DELETE FROM t WHERE id = 1;")
+        self.assertEqual(r.returncode, 0)
+        self.assertEqual(output_lines(r), ["DELETE FROM t"])
+
+    def test_update_parsed(self):
+        r = run_sql("UPDATE t SET x = 2 WHERE id = 1;")
+        self.assertEqual(r.returncode, 0)
+        self.assertEqual(output_lines(r), ["UPDATE t"])
+
+    def test_alter_add_parsed(self):
+        r = run_sql("ALTER TABLE t ADD COLUMN age INT32;")
+        self.assertEqual(r.returncode, 0)
+        self.assertEqual(output_lines(r), ["ALTER_TABLE t ADD age"])
+
+    def test_alter_drop_parsed(self):
+        r = run_sql("ALTER TABLE t DROP COLUMN age;")
+        self.assertEqual(r.returncode, 0)
+        self.assertEqual(output_lines(r), ["ALTER_TABLE t DROP age"])
+
+    def test_float_and_bool_literals(self):
+        r = run_sql("INSERT INTO t VALUES (19.99, true, false, -3.5);")
+        self.assertEqual(r.returncode, 0)
+        self.assertEqual(
+            output_lines(r),
+            ["INSERT_INTO t (float:19.99, bool:true, bool:false, float:-3.5)"],
+        )
 
     def test_drop_unsupported(self):
         r = run_sql("DROP TABLE t;")

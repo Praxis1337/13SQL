@@ -7,7 +7,7 @@ namespace portal
 
 	void Portal::Start(unique_ptr<planner::AbstractPlanNode> plan)
 	{
-		plan_  = move(plan);
+		plan_  = std::move(plan);
 		state_ = PortalState::READY;
 	}
 

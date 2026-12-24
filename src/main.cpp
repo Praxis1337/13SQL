@@ -1,32 +1,27 @@
 /*
- * Top-level CLI entry point for 13SQL MVP.
- * Reads SQL from a file path, from piped stdin (non-TTY), or interactively; parses to SqlCommand.
- * Default: one summary line per command; `-v`/`--verbose` adds line, tokens, and AST. Use
- * `-h`/`--help` for usage. Returns non-zero on parse or I/O errors.
+ * Top-level CLI entry point for 13SQL.
+ * Reads SQL from a file path, from piped stdin (non-TTY), or interactively.
+ * Use `-v`/`--verbose` to dump line, tokens, and AST; `-h`/`--help` for usage;
+ * `-V`/`--version` for the version string. Returns non-zero on parse or I/O errors.
  */
 
+#ifndef THIRTEEN_SQL_VERSION
+#define THIRTEEN_SQL_VERSION "0.1.0"
+#endif
+
 #include "13sql.hpp"
-#include "include/catalog/catalog.h"
-#include "planner/query_planner.h"
-#include "executor/executor.hpp"
-#include "executor/portal.hpp"
 #include "executor/query_renderer.hpp"
+#include "cli/linenoise.h"
 
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 #include <exception>
 #include <iomanip>
 #include <iostream>
-#include <string>
-#include <sys/stat.h>
-#include <unistd.h>
-#include <vector>
-
-/////
-#include "cli/linenoise.h"
-
-#include <cstdlib>
 #include <sstream>
+#include <string>
+#include <unistd.h>
 #include <vector>
 
 /*
@@ -35,16 +30,20 @@
  */
 static void print_help(std::ostream& os, const char* prog) {
 	const char* p = (prog && prog[0]) ? prog : "13sql";
-	os << "13sql - SQL parser (MVP)\n\n"
+	os << "13sql " << THIRTEEN_SQL_VERSION << " - embedded SQL database engine\n\n"
 	   << "Usage:\n  " << p << " [options] [FILE.sql]\n\n"
 	   << "Options:\n"
 	   << "  -h, --help          Show this help and exit.\n"
+	   << "  -V, --version       Show version and exit.\n"
 	   << "  -v, --verbose       For each statement: source line, token stream, summary line, "
 	      "AST.\n"
-	   << "                      With FILE: read that file. Without FILE: SQL must be piped on "
-	      "stdin.\n\n"
-	   << "Interactive REPL meta-commands:\n"
-	   << "  help, --help, -h    Print this help.\n\n"
+	   << "                      Requires FILE or piped stdin.\n\n"
+	   << "Interactive REPL commands:\n"
+	   << "  .tables             List tables in ./data.\n"
+	   << "  .schema <table>     Show column definitions for a table.\n"
+	   << "  .clear              Clear the terminal.\n"
+	   << "  .help               Print this help.\n"
+	   << "  .exit               Exit the REPL.\n\n"
 	   << "Examples:\n"
 	   << "  " << p << " script.sql\n"
 	   << "  " << p << " -v script.sql\n";
@@ -52,6 +51,10 @@ static void print_help(std::ostream& os, const char* prog) {
 
 static bool arg_is_help(const char* a) {
 	return a && (std::string(a) == "-h" || std::string(a) == "--help");
+}
+
+static bool arg_is_version(const char* a) {
+	return a && (std::string(a) == "-V" || std::string(a) == "--version");
 }
 
 static bool arg_is_verbose(const char* a) {
@@ -101,7 +104,17 @@ static const char* sql_error_type_string(SqlErrorType type) {
 }
 
 static const char* literal_tag_str(SqlLiteral::Tag tag) {
-	return tag == SqlLiteral::LIT_INTEGER ? "int" : "str";
+	switch (tag) {
+	case SqlLiteral::LIT_INTEGER:
+		return "int";
+	case SqlLiteral::LIT_FLOAT:
+		return "float";
+	case SqlLiteral::LIT_BOOL:
+		return "bool";
+	case SqlLiteral::LIT_STRING:
+		return "str";
+	}
+	return "str";
 }
 
 static void print_command(const SqlCommand& cmd) {
@@ -134,6 +147,22 @@ static void print_command(const SqlCommand& cmd) {
 		} else {
 			std::cout << "SHOW TABLE " << c.table_name << "\n";
 		}
+		break;
+	}
+	case SQL_DELETE: {
+		const auto& c = std::get<DeleteCmd>(cmd.data);
+		std::cout << "DELETE FROM " << c.table_name << "\n";
+		break;
+	}
+	case SQL_UPDATE: {
+		const auto& c = std::get<UpdateCmd>(cmd.data);
+		std::cout << "UPDATE " << c.table_name << "\n";
+		break;
+	}
+	case SQL_ALTER_TABLE: {
+		const auto& c = std::get<AlterTableCmd>(cmd.data);
+		std::cout << "ALTER_TABLE " << c.table_name << (c.is_add ? " ADD " : " DROP ")
+		          << c.column_name << "\n";
 		break;
 	}
 	default:
@@ -243,20 +272,9 @@ static void save_history_command(const std::string& hist_file, const std::string
 	}
 }
 
-static void ExecutePlan(executar::Executor& executor,
-                        std::unique_ptr<planner::AbstractPlanNode> plan) {
-	portal::Portal portal;
-	portal.Start(std::move(plan));
-	executar::QueryResult result;
-	portal.Run(executor, result);
-	QueryRenderer::render(result);
-}
-
-int command_loop(const char* prog, catalog::DiskCatalog& catalog, planner::QueryPlanner& planner,
-                 executar::Executor& executor) {
-	std::cout << "13DB: Release 0.0.1 - Development" << std::endl;
-	std::cout << "MVP Database\n" << std::endl;
-	std::cout << "Type \".help\" for usage, \".exit\" to quit\n" << std::endl;
+int command_loop(const char* prog, db::Database& database) {
+	std::cout << "13SQL " << THIRTEEN_SQL_VERSION << "\n"
+	          << "Type \".help\" for usage, \".exit\" to quit.\n\n";
 
 	std::vector<SqlCommand> commands;
 	std::string             sql_buffer;
@@ -303,7 +321,7 @@ int command_loop(const char* prog, catalog::DiskCatalog& catalog, planner::Query
 			if (command == ".tables") {
 				save_history_command(hist_file, trimmed);
 
-				auto                                  tables  = catalog.GetTableNames();
+				auto                                  tables  = database.GetTableNames();
 				std::vector<std::string>              headers = {"Table Name"};
 				std::vector<std::vector<std::string>> rows;
 
@@ -330,13 +348,13 @@ int command_loop(const char* prog, catalog::DiskCatalog& catalog, planner::Query
 				}
 
 				try {
-					auto schema = catalog.GetTableSchema(table_name);
+					auto schema = database.GetTableSchema(table_name);
 
 					std::vector<std::string>              headers = {"Column Name", "Type", "Size"};
 					std::vector<std::vector<std::string>> rows;
 
 					for (const auto& col : schema->GetColumns()) {
-						rows.push_back({col.name, catalog::DataTypeToString(col.type),
+						rows.push_back({col.name, db::catalog::DataTypeToString(col.type),
 						                std::to_string(col.size)});
 					}
 
@@ -370,10 +388,10 @@ int command_loop(const char* prog, catalog::DiskCatalog& catalog, planner::Query
 
 				if (cmd.ast) {
 					try {
-						auto plan = planner.Plan(*cmd.ast);
-						ExecutePlan(executor, std::move(plan));
+						auto result = database.ExecuteAst(*cmd.ast);
+						QueryRenderer::render(result);
 					} catch (const std::exception& e) {
-						std::cerr << "Planner/Catalog Error: " << e.what() << "\n";
+						std::cerr << "Error: " << e.what() << "\n";
 					}
 				}
 			}
@@ -392,24 +410,21 @@ int command_loop(const char* prog, catalog::DiskCatalog& catalog, planner::Query
 	return 0;
 }
 int main(int argc, char** argv) {
-	// Create data directory
-	struct stat st;
-	if (stat("./data", &st) == -1) {
-		mkdir("./data", 0700);
-	}
-	catalog::DiskCatalog  catalog("./data");
-	planner::QueryPlanner planner(&catalog);
-
 	try {
 		std::vector<SqlCommand> commands;
 
-		bool        verbose   = false;
-		bool        want_help = false;
-		const char* path      = nullptr;
+		bool        verbose      = false;
+		bool        want_help    = false;
+		bool        want_version = false;
+		const char* path         = nullptr;
 
 		for (int i = 1; i < argc; ++i) {
 			if (arg_is_help(argv[i])) {
 				want_help = true;
+				continue;
+			}
+			if (arg_is_version(argv[i])) {
+				want_version = true;
 				continue;
 			}
 			if (arg_is_verbose(argv[i])) {
@@ -434,13 +449,18 @@ int main(int argc, char** argv) {
 			return 0;
 		}
 
+		if (want_version) {
+			std::cout << "13sql " << THIRTEEN_SQL_VERSION << '\n';
+			return 0;
+		}
+
 		if (verbose && !path && isatty(STDIN_FILENO)) {
 			std::cerr << "13sql: --verbose requires a FILE or piped stdin.\n";
 			print_help(std::cerr, argv[0]);
 			return 1;
 		}
 
-		executar::Executor executor(&catalog, "./data");
+		db::Database database("./data");
 
 		auto dump_commands = [&]() {
 			for (const auto& cmd : commands) {
@@ -456,10 +476,10 @@ int main(int argc, char** argv) {
 				}
 				if (cmd.ast) {
 					try {
-						auto plan = planner.Plan(*cmd.ast);
-						ExecutePlan(executor, std::move(plan));
+						auto result = database.ExecuteAst(*cmd.ast);
+						QueryRenderer::render(result);
 					} catch (const std::exception& e) {
-						std::cerr << "Planner/Catalog Error: " << e.what() << "\n";
+						std::cerr << "Error: " << e.what() << "\n";
 					}
 				}
 			}
@@ -472,7 +492,7 @@ int main(int argc, char** argv) {
 			commands = parse_commands(std::cin);
 			dump_commands();
 		} else {
-			command_loop(argv[0], catalog, planner, executor);
+			command_loop(argv[0], database);
 		}
 
 		return 0;

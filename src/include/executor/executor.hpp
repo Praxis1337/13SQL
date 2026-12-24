@@ -50,7 +50,7 @@ namespace executar
 	/*
 	- Executor: takes a plan tree and executes it against the storage engine.
 	# Responsibilities:
-	   - Execute INSERT, SELECT, CREATE TABLE, SHOW plans
+	   - Execute INSERT, SELECT, CREATE TABLE, SHOW, DELETE, UPDATE, ALTER TABLE plans
 	   - Coordinate with catalog for schema resolution
 	   - Manage page-level I/O via Pager
 	   - Serialize/deserialize rows
@@ -80,10 +80,15 @@ namespace executar
 			QueryResult ExecuteCreateTable(planner::CreateTablePlanNode* plan);
 			QueryResult ExecuteShow(planner::ShowPlanNode* plan);
 			QueryResult ExecuteDelete(planner::DeletePlanNode* plan);
+			QueryResult ExecuteUpdate(planner::UpdatePlanNode* plan);
+			QueryResult ExecuteAlterTable(planner::AlterTablePlanNode* plan);
 
 			// Storage engine helpers
 			Schema BuildStorageSchema(const catalog::Schema* cat_schema);
 			ColumnValue StringToColumnValue(const string& str, catalog::DataType type);
+			ColumnValue CloneColumnValue(const ColumnValue& val);
+			ColumnValue DefaultColumnValue(catalog::DataType type);
+			void AppendSerializedRow(pager::Pager& pager, const uint8_t* row_data, uint32_t size);
 
 			// Predicate evaluation
 			bool EvaluatePredicate(const vector<ColumnValue>&        row_values,

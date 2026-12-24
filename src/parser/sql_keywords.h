@@ -39,6 +39,8 @@ namespace SQL {
 	inline constexpr const char* CREATE   = "CREATE";
 	inline constexpr const char* DROP     = "DROP";
 	inline constexpr const char* ALTER    = "ALTER";
+	inline constexpr const char* ADD      = "ADD";
+	inline constexpr const char* COLUMN   = "COLUMN";
 	inline constexpr const char* TABLE    = "TABLE";
 	inline constexpr const char* VIEW     = "VIEW";
 	inline constexpr const char* INDEX    = "INDEX";
@@ -170,7 +172,7 @@ namespace SQL {
 		/* DML */
 		"SELECT", "INSERT", "UPDATE", "DELETE", "MERGE", "REPLACE",
 		/* DDL */
-		"CREATE", "DROP", "ALTER", "TABLE", "VIEW", "INDEX", "SCHEMA",
+		"CREATE", "DROP", "ALTER", "ADD", "COLUMN", "TABLE", "VIEW", "INDEX", "SCHEMA",
 		"DATABASE", "TRIGGER", "SEQUENCE",
 		/* Clauses */
 		"FROM", "WHERE", "SET", "INTO", "VALUES", "ON", "AS", "IN", "EXISTS",

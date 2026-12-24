@@ -6,6 +6,7 @@
 #include <unordered_map>
 #include <memory>
 #include <stdexcept>
+#include <cstdio>
 #include <filesystem>
 
 namespace catalog {
@@ -29,6 +30,8 @@ public:
      */
     virtual std::vector<std::string> GetTableNames() const = 0;
     virtual void CreateTable(const std::string& table_name, const std::vector<ColumnDef>& columns) = 0;
+    virtual void UpdateTableSchema(const std::string& table_name,
+                                   const std::vector<ColumnDef>& columns) = 0;
 };
 
 /**
@@ -58,11 +61,20 @@ public:
     /**
      * Registers a new table and its schema in the catalog.
      */
-    void CreateTable(const std::string& table_name, const std::vector<ColumnDef>& columns) {
+    void CreateTable(const std::string& table_name, const std::vector<ColumnDef>& columns) override {
         if (tables_.find(table_name) != tables_.end()) {
             throw std::runtime_error("Table already exists: " + table_name);
         }
         tables_[table_name] = std::make_shared<Schema>(columns);
+    }
+
+    void UpdateTableSchema(const std::string& table_name,
+                           const std::vector<ColumnDef>& columns) override {
+        auto it = tables_.find(table_name);
+        if (it == tables_.end()) {
+            throw std::runtime_error("Table not found in catalog: " + table_name);
+        }
+        it->second = std::make_shared<Schema>(columns);
     }
 };
 
@@ -105,7 +117,7 @@ public:
         return tables;
     }
 
-    void CreateTable(const std::string& table_name, const std::vector<ColumnDef>& columns) {
+    void CreateTable(const std::string& table_name, const std::vector<ColumnDef>& columns) override {
         if (cache_.find(table_name) != cache_.end()) {
             throw std::runtime_error("Table already exists: " + table_name);
         }
@@ -121,6 +133,23 @@ public:
         check_file.close();
 
         schema->SaveToFile(filepath);
+        cache_[table_name] = schema;
+    }
+
+    void UpdateTableSchema(const std::string& table_name,
+                           const std::vector<ColumnDef>& columns) override {
+        // Verify table exists first
+        (void)GetTableSchema(table_name);
+
+        auto        schema   = std::make_shared<Schema>(columns);
+        std::string filepath = directory_ + "/" + table_name + ".schema";
+        std::string tmp_path = filepath + ".tmp";
+
+        schema->SaveToFile(tmp_path);
+        if (std::rename(tmp_path.c_str(), filepath.c_str()) != 0) {
+            std::remove(tmp_path.c_str());
+            throw std::runtime_error("Failed to replace schema file for table: " + table_name);
+        }
         cache_[table_name] = schema;
     }
 };

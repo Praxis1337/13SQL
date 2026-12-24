@@ -17,6 +17,8 @@ private:
     std::unique_ptr<AbstractPlanNode> PlanCreateTable(const AstCreateTableStmt& stmt);
     std::unique_ptr<AbstractPlanNode> PlanShow(const AstShowStmt& stmt);
     std::unique_ptr<AbstractPlanNode> PlanDelete(const AstDeleteStmt& stmt);
+    std::unique_ptr<AbstractPlanNode> PlanUpdate(const AstUpdateStmt& stmt);
+    std::unique_ptr<AbstractPlanNode> PlanAlterTable(const AstAlterTableStmt& stmt);
 
 public:
     explicit QueryPlanner(catalog::Catalog* catalog) : catalog_(catalog) {}

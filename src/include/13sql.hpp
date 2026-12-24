@@ -15,6 +15,7 @@
 
 #include "executor/executor.hpp"
 #include "storage/pager/pager.hpp"
+#include "database.hpp"
 
 using namespace std;
 using namespace pager;

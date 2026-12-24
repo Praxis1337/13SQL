@@ -24,6 +24,7 @@ typedef enum TokenType {
 	TOKEN_KEYWORD,        /* SQL reserved word (uppercased), e.g. SELECT, FROM */
 	TOKEN_IDENTIFIER,     /* user-defined name, e.g. table / column names */
 	TOKEN_LITERAL_INT,    /* integer literal, e.g. 42 */
+	TOKEN_LITERAL_FLOAT,  /* floating-point literal, e.g. 19.99 */
 	TOKEN_LITERAL_STRING, /* single-quoted string literal, e.g. 'hello' */
 	TOKEN_SYMBOL          /* punctuation: ( ) , ; * = < > etc. */
 } TokenType;
@@ -40,6 +41,7 @@ inline const char* token_type_str(TokenType t) {
 	case TOKEN_KEYWORD:        return "KEYWORD";
 	case TOKEN_IDENTIFIER:     return "IDENTIFIER";
 	case TOKEN_LITERAL_INT:    return "LITERAL_INT";
+	case TOKEN_LITERAL_FLOAT:  return "LITERAL_FLOAT";
 	case TOKEN_LITERAL_STRING: return "LITERAL_STRING";
 	case TOKEN_SYMBOL:         return "SYMBOL";
 	}

@@ -1,55 +1,94 @@
 #include "query_planner.h"
+#include <cctype>
 #include <stdexcept>
 #include <iostream>
 
 namespace planner {
 
+static void ParseColumnType(const std::string& raw_type, catalog::DataType& out_type,
+                            uint32_t& out_size) {
+    std::string type_name = raw_type;
+    for (auto& c : type_name)
+        c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+
+    if (type_name == "INT" || type_name == "INT32" || type_name == "INTEGER") {
+        out_type = catalog::DataType::INT32;
+        out_size = 4;
+    } else if (type_name == "FLOAT" || type_name == "FLOAT64" || type_name == "DOUBLE" ||
+               type_name == "REAL") {
+        out_type = catalog::DataType::FLOAT64;
+        out_size = 8;
+    } else if (type_name == "VARCHAR" || type_name == "TEXT") {
+        out_type = catalog::DataType::VARCHAR;
+        out_size = 255;
+    } else if (type_name == "BOOLEAN" || type_name == "BOOL") {
+        out_type = catalog::DataType::BOOLEAN;
+        out_size = 1;
+    } else {
+        throw std::runtime_error("Unsupported data type: " + raw_type);
+    }
+}
+
 static void ExtractPredicates(const AstNode* expr, std::vector<PredicateInfo>& predicates) {
     if (!expr) return;
-    if (expr->kind == AstNodeKind::EXPR_BINARY_OP) {
-        const auto& binary_expr = ast_cast<AstBinaryExpr>(*expr);
-        if (binary_expr.op == SqlBinaryOp::OP_AND) {
-            ExtractPredicates(binary_expr.left.get(), predicates);
-            ExtractPredicates(binary_expr.right.get(), predicates);
-        } else {
-            PredicateInfo pred;
-            pred.op = binary_expr.op;
-            
-            if (binary_expr.left->kind == AstNodeKind::EXPR_IDENTIFIER && binary_expr.right->kind == AstNodeKind::EXPR_LITERAL) {
-                pred.column_name = ast_cast<AstIdentifier>(*binary_expr.left).name;
-                const auto& lit = ast_cast<AstLiteral>(*binary_expr.right);
-                pred.literal_value = lit.value;
-                pred.is_string_literal = (lit.tag == AstLiteral::Tag::STRING);
-                predicates.push_back(pred);
-            } else if (binary_expr.left->kind == AstNodeKind::NODE_COLUMN_REF && binary_expr.right->kind == AstNodeKind::EXPR_LITERAL) {
-                pred.column_name = ast_cast<AstColumnRef>(*binary_expr.left).column;
-                const auto& lit = ast_cast<AstLiteral>(*binary_expr.right);
-                pred.literal_value = lit.value;
-                pred.is_string_literal = (lit.tag == AstLiteral::Tag::STRING);
-                predicates.push_back(pred);
-            }
-            else if (binary_expr.right->kind == AstNodeKind::EXPR_IDENTIFIER && binary_expr.left->kind == AstNodeKind::EXPR_LITERAL) {
-                pred.column_name = ast_cast<AstIdentifier>(*binary_expr.right).name;
-                const auto& lit = ast_cast<AstLiteral>(*binary_expr.left);
-                pred.literal_value = lit.value;
-                pred.is_string_literal = (lit.tag == AstLiteral::Tag::STRING);
-                if (binary_expr.op == SqlBinaryOp::OP_LT) pred.op = SqlBinaryOp::OP_GT;
-                else if (binary_expr.op == SqlBinaryOp::OP_LE) pred.op = SqlBinaryOp::OP_GE;
-                else if (binary_expr.op == SqlBinaryOp::OP_GT) pred.op = SqlBinaryOp::OP_LT;
-                else if (binary_expr.op == SqlBinaryOp::OP_GE) pred.op = SqlBinaryOp::OP_LE;
-                predicates.push_back(pred);
-            } else if (binary_expr.right->kind == AstNodeKind::NODE_COLUMN_REF && binary_expr.left->kind == AstNodeKind::EXPR_LITERAL) {
-                pred.column_name = ast_cast<AstColumnRef>(*binary_expr.right).column;
-                const auto& lit = ast_cast<AstLiteral>(*binary_expr.left);
-                pred.literal_value = lit.value;
-                pred.is_string_literal = (lit.tag == AstLiteral::Tag::STRING);
-                if (binary_expr.op == SqlBinaryOp::OP_LT) pred.op = SqlBinaryOp::OP_GT;
-                else if (binary_expr.op == SqlBinaryOp::OP_LE) pred.op = SqlBinaryOp::OP_GE;
-                else if (binary_expr.op == SqlBinaryOp::OP_GT) pred.op = SqlBinaryOp::OP_LT;
-                else if (binary_expr.op == SqlBinaryOp::OP_GE) pred.op = SqlBinaryOp::OP_LE;
-                predicates.push_back(pred);
-            }
-        }
+    if (expr->kind != AstNodeKind::EXPR_BINARY_OP) {
+        throw std::runtime_error("Invalid WHERE condition: expected binary comparison.");
+    }
+    const auto& binary_expr = ast_cast<AstBinaryExpr>(*expr);
+    if (binary_expr.op == SqlBinaryOp::OP_AND) {
+        ExtractPredicates(binary_expr.left.get(), predicates);
+        ExtractPredicates(binary_expr.right.get(), predicates);
+        return;
+    }
+
+    PredicateInfo pred;
+    pred.op = binary_expr.op;
+
+    if (binary_expr.left->kind == AstNodeKind::EXPR_IDENTIFIER &&
+        binary_expr.right->kind == AstNodeKind::EXPR_LITERAL) {
+        pred.column_name       = ast_cast<AstIdentifier>(*binary_expr.left).name;
+        const auto& lit        = ast_cast<AstLiteral>(*binary_expr.right);
+        pred.literal_value     = lit.value;
+        pred.is_string_literal = (lit.tag == AstLiteral::Tag::STRING);
+        predicates.push_back(pred);
+    } else if (binary_expr.left->kind == AstNodeKind::NODE_COLUMN_REF &&
+               binary_expr.right->kind == AstNodeKind::EXPR_LITERAL) {
+        pred.column_name       = ast_cast<AstColumnRef>(*binary_expr.left).column;
+        const auto& lit        = ast_cast<AstLiteral>(*binary_expr.right);
+        pred.literal_value     = lit.value;
+        pred.is_string_literal = (lit.tag == AstLiteral::Tag::STRING);
+        predicates.push_back(pred);
+    } else if (binary_expr.right->kind == AstNodeKind::EXPR_IDENTIFIER &&
+               binary_expr.left->kind == AstNodeKind::EXPR_LITERAL) {
+        pred.column_name       = ast_cast<AstIdentifier>(*binary_expr.right).name;
+        const auto& lit        = ast_cast<AstLiteral>(*binary_expr.left);
+        pred.literal_value     = lit.value;
+        pred.is_string_literal = (lit.tag == AstLiteral::Tag::STRING);
+        if (binary_expr.op == SqlBinaryOp::OP_LT) pred.op = SqlBinaryOp::OP_GT;
+        else if (binary_expr.op == SqlBinaryOp::OP_LE) pred.op = SqlBinaryOp::OP_GE;
+        else if (binary_expr.op == SqlBinaryOp::OP_GT) pred.op = SqlBinaryOp::OP_LT;
+        else if (binary_expr.op == SqlBinaryOp::OP_GE) pred.op = SqlBinaryOp::OP_LE;
+        predicates.push_back(pred);
+    } else if (binary_expr.right->kind == AstNodeKind::NODE_COLUMN_REF &&
+               binary_expr.left->kind == AstNodeKind::EXPR_LITERAL) {
+        pred.column_name       = ast_cast<AstColumnRef>(*binary_expr.right).column;
+        const auto& lit        = ast_cast<AstLiteral>(*binary_expr.left);
+        pred.literal_value     = lit.value;
+        pred.is_string_literal = (lit.tag == AstLiteral::Tag::STRING);
+        if (binary_expr.op == SqlBinaryOp::OP_LT) pred.op = SqlBinaryOp::OP_GT;
+        else if (binary_expr.op == SqlBinaryOp::OP_LE) pred.op = SqlBinaryOp::OP_GE;
+        else if (binary_expr.op == SqlBinaryOp::OP_GT) pred.op = SqlBinaryOp::OP_LT;
+        else if (binary_expr.op == SqlBinaryOp::OP_GE) pred.op = SqlBinaryOp::OP_LE;
+        predicates.push_back(pred);
+    } else {
+        throw std::runtime_error("Invalid WHERE condition: expected column OP literal.");
+    }
+}
+
+static void ValidatePredicateColumns(const catalog::Schema*            schema,
+                                     const std::vector<PredicateInfo>& predicates) {
+    for (const auto& pred : predicates) {
+        (void)schema->GetColumn(pred.column_name);
     }
 }
 
@@ -65,6 +104,10 @@ std::unique_ptr<AbstractPlanNode> QueryPlanner::Plan(const AstNode& ast) {
             return PlanShow(ast_cast<AstShowStmt>(ast));
         case AstNodeKind::STMT_DELETE:
             return PlanDelete(ast_cast<AstDeleteStmt>(ast));
+        case AstNodeKind::STMT_UPDATE:
+            return PlanUpdate(ast_cast<AstUpdateStmt>(ast));
+        case AstNodeKind::STMT_ALTER_TABLE:
+            return PlanAlterTable(ast_cast<AstAlterTableStmt>(ast));
         default:
             throw std::runtime_error("Unsupported AST node kind for planning.");
     }
@@ -87,6 +130,7 @@ std::unique_ptr<AbstractPlanNode> QueryPlanner::PlanSelect(const AstSelectStmt& 
     if (stmt.where_clause) {
         std::vector<PredicateInfo> predicates;
         ExtractPredicates(stmt.where_clause.get(), predicates);
+        ValidatePredicateColumns(table_schema, predicates);
         scan_node->SetPredicates(std::move(predicates));
     }
 
@@ -146,30 +190,13 @@ std::unique_ptr<AbstractPlanNode> QueryPlanner::PlanInsert(const AstInsertStmt& 
 std::unique_ptr<AbstractPlanNode> QueryPlanner::PlanCreateTable(const AstCreateTableStmt& stmt) {
     std::vector<catalog::ColumnDef> columns;
     for (const auto& col_ast : stmt.columns) {
-        const auto& col_def = ast_cast<AstColumnDef>(*col_ast);
+        const auto&       col_def = ast_cast<AstColumnDef>(*col_ast);
         catalog::DataType type;
-        uint32_t size = 4; // Default size
-
-        std::string type_name = col_def.type_name;
-        // Basic uppercase conversion for type matching
-        for (auto& c : type_name) c = std::toupper(c);
-
-        if (type_name == "INT" || type_name == "INTEGER") {
-            type = catalog::DataType::INT32;
-            size = 4;
-        } else if (type_name == "VARCHAR" || type_name == "TEXT") {
-            type = catalog::DataType::VARCHAR;
-            size = 255; // Default max size for now
-        } else if (type_name == "BOOLEAN" || type_name == "BOOL") {
-            type = catalog::DataType::BOOLEAN;
-            size = 1;
-        } else {
-            throw std::runtime_error("Unsupported data type in CREATE TABLE: " + col_def.type_name);
-        }
-
+        uint32_t          size = 0;
+        ParseColumnType(col_def.type_name, type, size);
         columns.emplace_back(col_def.col_name, type, size);
     }
-    
+
     return std::make_unique<CreateTablePlanNode>(stmt.table_name, std::move(columns));
 }
 
@@ -179,15 +206,78 @@ std::unique_ptr<AbstractPlanNode> QueryPlanner::PlanShow(const AstShowStmt& stmt
 
 std::unique_ptr<AbstractPlanNode> QueryPlanner::PlanDelete(const AstDeleteStmt& stmt) {
     const catalog::Schema* table_schema = catalog_->GetTableSchema(stmt.table_name);
-    auto delete_node = make_unique<DeletePlanNode>(table_schema, stmt.table_name);
+    auto delete_node = std::make_unique<DeletePlanNode>(table_schema, stmt.table_name);
 
     if (stmt.where_clause) {
-        vector<PredicateInfo> predicates;
+        std::vector<PredicateInfo> predicates;
         ExtractPredicates(stmt.where_clause.get(), predicates);
-        delete_node->SetPredicates(move(predicates));
+        ValidatePredicateColumns(table_schema, predicates);
+        delete_node->SetPredicates(std::move(predicates));
     }
 
     return delete_node;
+}
+
+std::unique_ptr<AbstractPlanNode> QueryPlanner::PlanUpdate(const AstUpdateStmt& stmt) {
+    const catalog::Schema* table_schema = catalog_->GetTableSchema(stmt.table_name);
+
+    std::vector<UpdateAssignment> assignments;
+    for (const auto& assign_node : stmt.assignments) {
+        const auto& assign = ast_cast<AstAssignment>(*assign_node);
+        if (!assign.value || assign.value->kind != AstNodeKind::EXPR_LITERAL) {
+            throw std::runtime_error("Only literal values are supported in UPDATE SET.");
+        }
+        const auto& lit = ast_cast<AstLiteral>(*assign.value);
+        assignments.push_back(
+            UpdateAssignment{assign.column, lit.value, lit.tag == AstLiteral::Tag::STRING});
+    }
+
+    auto update_node =
+        std::make_unique<UpdatePlanNode>(table_schema, stmt.table_name, std::move(assignments));
+
+    if (stmt.where_clause) {
+        std::vector<PredicateInfo> predicates;
+        ExtractPredicates(stmt.where_clause.get(), predicates);
+        ValidatePredicateColumns(table_schema, predicates);
+        update_node->SetPredicates(std::move(predicates));
+    }
+
+    return update_node;
+}
+
+std::unique_ptr<AbstractPlanNode> QueryPlanner::PlanAlterTable(const AstAlterTableStmt& stmt) {
+    const catalog::Schema* table_schema = catalog_->GetTableSchema(stmt.table_name);
+    const auto&            cols         = table_schema->GetColumns();
+
+    if (stmt.operation == AstAlterTableStmt::Operation::ADD_COLUMN) {
+        for (const auto& col : cols) {
+            if (col.name == stmt.column_name) {
+                throw std::runtime_error("Duplicate column name: " + stmt.column_name);
+            }
+        }
+        catalog::DataType type;
+        uint32_t          size = 0;
+        ParseColumnType(stmt.column_type, type, size);
+        return std::make_unique<AlterTablePlanNode>(stmt.table_name, AlterOperation::ADD_COLUMN,
+                                                    stmt.column_name, type, size);
+    }
+
+    bool found = false;
+    for (const auto& col : cols) {
+        if (col.name == stmt.column_name) {
+            found = true;
+            break;
+        }
+    }
+    if (!found) {
+        throw std::runtime_error("Column not found for DROP COLUMN: " + stmt.column_name);
+    }
+    if (cols.size() <= 1) {
+        throw std::runtime_error("Cannot drop the last remaining column in table: " +
+                                 stmt.table_name);
+    }
+    return std::make_unique<AlterTablePlanNode>(stmt.table_name, AlterOperation::DROP_COLUMN,
+                                                stmt.column_name);
 }
 
 } // namespace planner

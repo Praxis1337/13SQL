@@ -66,8 +66,16 @@ struct TokenCursor {
 
 	bool is_literal() const {
 		if (at_end()) return false;
-		return tokens[pos].type == TOKEN_LITERAL_INT ||
-		       tokens[pos].type == TOKEN_LITERAL_STRING;
+		const TokenType t = tokens[pos].type;
+		if (t == TOKEN_LITERAL_INT || t == TOKEN_LITERAL_FLOAT || t == TOKEN_LITERAL_STRING)
+			return true;
+		if (is_keyword(SQL::Keywords::TRUE_) || is_keyword(SQL::Keywords::FALSE_))
+			return true;
+		if (is_symbol('-') && pos + 1 < tokens.size() &&
+		    (tokens[pos + 1].type == TOKEN_LITERAL_INT ||
+		     tokens[pos + 1].type == TOKEN_LITERAL_FLOAT))
+			return true;
+		return false;
 	}
 
 	Token consume() {
@@ -122,6 +130,7 @@ static AstNodePtr parse_insert_stmt(TokenCursor& cur);
 static AstNodePtr parse_create_table(TokenCursor& cur);
 static AstNodePtr parse_update_stmt(TokenCursor& cur);
 static AstNodePtr parse_delete_stmt(TokenCursor& cur);
+static AstNodePtr parse_alter_table(TokenCursor& cur);
 static AstNodePtr parse_drop_table(TokenCursor& cur);
 static AstNodePtr parse_explain_stmt(TokenCursor& cur);
 static AstNodePtr parse_show_stmt(TokenCursor& cur);
@@ -146,6 +155,7 @@ AstNodePtr build_ast(const std::vector<Token>& tokens, int line) {
 	if (kw == SQL::Keywords::CREATE)  return parse_create_table(cur);
 	if (kw == SQL::Keywords::UPDATE)  return parse_update_stmt(cur);
 	if (kw == SQL::Keywords::DELETE_) return parse_delete_stmt(cur);
+	if (kw == SQL::Keywords::ALTER)   return parse_alter_table(cur);
 	if (kw == SQL::Keywords::DROP)    return parse_drop_table(cur);
 	if (kw == SQL::Keywords::EXPLAIN) return parse_explain_stmt(cur);
 	if (kw == SQL::Keywords::SHOW)    return parse_show_stmt(cur);
@@ -158,64 +168,130 @@ AstNodePtr build_ast(const std::vector<Token>& tokens, int line) {
  * Leaf helpers
  * =========================================================================== */
 
-/* Consumes the current token as a literal (int or string). */
+/* Consumes the current token(s) as a literal (int, float, bool, or string). */
 static AstNodePtr parse_literal(TokenCursor& cur) {
 	if (cur.at_end() || !cur.is_literal())
 		throw SqlError(SQL_ERROR_SYNTAX, cur.line, "Expected a literal value.");
 
+	if (cur.is_keyword(SQL::Keywords::TRUE_)) {
+		cur.consume();
+		return std::make_unique<AstLiteral>(AstLiteral::Tag::BOOL, "true", cur.line);
+	}
+	if (cur.is_keyword(SQL::Keywords::FALSE_)) {
+		cur.consume();
+		return std::make_unique<AstLiteral>(AstLiteral::Tag::BOOL, "false", cur.line);
+	}
+
+	bool negative = false;
+	if (cur.is_symbol('-')) {
+		negative = true;
+		cur.consume();
+	}
+
 	const Token& tok = cur.peek();
-	AstLiteral::Tag tag = (tok.type == TOKEN_LITERAL_INT)
-	                          ? AstLiteral::Tag::INTEGER
-	                          : AstLiteral::Tag::STRING;
-	std::string val = tok.value;
+	AstLiteral::Tag tag = AstLiteral::Tag::STRING;
+	if (tok.type == TOKEN_LITERAL_INT)
+		tag = AstLiteral::Tag::INTEGER;
+	else if (tok.type == TOKEN_LITERAL_FLOAT)
+		tag = AstLiteral::Tag::FLOAT;
+	else if (tok.type == TOKEN_LITERAL_STRING)
+		tag = AstLiteral::Tag::STRING;
+	else
+		throw SqlError(SQL_ERROR_SYNTAX, cur.line, "Expected a literal value.");
+
+	std::string val = negative ? ("-" + tok.value) : tok.value;
 	cur.consume();
 	return std::make_unique<AstLiteral>(tag, std::move(val), cur.line);
 }
 
 /* ===========================================================================
- * MVP statement parsers
+ * Expression parser
  * =========================================================================== */
 
 static AstNodePtr parse_primary_expr(TokenCursor& cur) {
 	int line = cur.line;
+	if (cur.is_literal()) {
+		return parse_literal(cur);
+	}
 	if (cur.peek_type() == TOKEN_IDENTIFIER) {
 		std::string name = cur.expect_identifier();
 		return std::make_unique<AstIdentifier>(name, line);
-	} else if (cur.is_literal()) {
-		return parse_literal(cur);
 	}
 	throw SqlError(SQL_ERROR_SYNTAX, line, "Expected an identifier or literal in expression.");
 }
 
-static SqlBinaryOp get_binary_op(const std::string& op_str) {
-	if (op_str == "=") return OP_EQ;
-	if (op_str == "<>" || op_str == "!=") return OP_NE;
-	if (op_str == "<") return OP_LT;
-	if (op_str == "<=") return OP_LE;
-	if (op_str == ">") return OP_GT;
-	if (op_str == ">=") return OP_GE;
-	throw std::runtime_error("Unknown operator: " + op_str);
+static bool try_parse_comparison_op(TokenCursor& cur, SqlBinaryOp& out_op) {
+	if (cur.peek_type() != TOKEN_SYMBOL)
+		return false;
+
+	const std::string& first = cur.peek_value();
+	if (first.size() != 1)
+		return false;
+
+	char c1 = first[0];
+	char c2 = '\0';
+	if (cur.pos + 1 < cur.tokens.size() && cur.tokens[cur.pos + 1].type == TOKEN_SYMBOL &&
+	    cur.tokens[cur.pos + 1].value.size() == 1) {
+		c2 = cur.tokens[cur.pos + 1].value[0];
+	}
+
+	if (c1 == '=' && c2 != '=') {
+		out_op = OP_EQ;
+		cur.consume();
+		return true;
+	}
+	if (c1 == '!' && c2 == '=') {
+		out_op = OP_NE;
+		cur.consume();
+		cur.consume();
+		return true;
+	}
+	if (c1 == '<' && c2 == '>') {
+		out_op = OP_NE;
+		cur.consume();
+		cur.consume();
+		return true;
+	}
+	if (c1 == '<' && c2 == '=') {
+		out_op = OP_LE;
+		cur.consume();
+		cur.consume();
+		return true;
+	}
+	if (c1 == '>' && c2 == '=') {
+		out_op = OP_GE;
+		cur.consume();
+		cur.consume();
+		return true;
+	}
+	if (c1 == '<') {
+		out_op = OP_LT;
+		cur.consume();
+		return true;
+	}
+	if (c1 == '>') {
+		out_op = OP_GT;
+		cur.consume();
+		return true;
+	}
+	return false;
 }
 
 static AstNodePtr parse_expr(TokenCursor& cur) {
-	int line = cur.line;
-	auto left = parse_primary_expr(cur);
+	int         line = cur.line;
+	auto        left = parse_primary_expr(cur);
+	SqlBinaryOp op   = OP_INVALID;
 
-	if (cur.peek_type() == TOKEN_SYMBOL) {
-		std::string op_str = cur.peek_value();
-		if (op_str == "=" || op_str == "<" || op_str == "<=" || op_str == ">" || op_str == ">=" || op_str == "<>" || op_str == "!=") {
+	if (try_parse_comparison_op(cur, op)) {
+		auto right = parse_primary_expr(cur);
+		auto bin   = std::make_unique<AstBinaryExpr>(op, std::move(left), std::move(right), line);
+
+		if (cur.is_keyword(SQL::Keywords::AND)) {
 			cur.consume();
-			auto right = parse_primary_expr(cur);
-			auto bin = std::make_unique<AstBinaryExpr>(get_binary_op(op_str), std::move(left), std::move(right), line);
-			
-			// Handle potentially chained AND operator
-			if (cur.is_keyword(SQL::Keywords::AND)) {
-				cur.consume();
-				auto rest = parse_expr(cur);
-				return std::make_unique<AstBinaryExpr>(OP_AND, std::move(bin), std::move(rest), line);
-			}
-			return bin;
+			auto rest = parse_expr(cur);
+			return std::make_unique<AstBinaryExpr>(OP_AND, std::move(bin), std::move(rest), line);
 		}
+		return bin;
 	}
 	return left;
 }
@@ -364,17 +440,94 @@ static AstNodePtr parse_show_stmt(TokenCursor& cur) {
 	return node;
 }
 
-/* ===========================================================================
- * Future statement stubs (not implemented for MVP)
- * =========================================================================== */
-
+/* ---------------------------------------------------------------------------
+ * UPDATE name SET col = literal [, col = literal ...] [WHERE expr];
+ * -------------------------------------------------------------------------*/
 static AstNodePtr parse_update_stmt(TokenCursor& cur) {
-	throw SqlError(SQL_ERROR_UNSUPPORTED, cur.line, "UPDATE is not yet implemented.");
+	int  line = cur.line;
+	auto node = std::make_unique<AstUpdateStmt>(line);
+
+	cur.expect_keyword(SQL::Keywords::UPDATE);
+	node->table_name = cur.expect_identifier();
+	cur.expect_keyword(SQL::Keywords::SET);
+
+	while (true) {
+		int         assign_line = cur.line;
+		std::string col_name    = cur.expect_identifier();
+		cur.expect_symbol('=');
+		auto value = parse_literal(cur);
+		node->assignments.push_back(
+		    std::make_unique<AstAssignment>(std::move(col_name), std::move(value), assign_line));
+		if (!cur.try_symbol(','))
+			break;
+	}
+
+	if (cur.try_keyword(SQL::Keywords::WHERE)) {
+		node->where_clause = parse_expr(cur);
+	}
+
+	cur.expect_symbol(';');
+	cur.expect_end();
+	return node;
 }
 
+/* ---------------------------------------------------------------------------
+ * DELETE FROM name [WHERE expr];
+ * -------------------------------------------------------------------------*/
 static AstNodePtr parse_delete_stmt(TokenCursor& cur) {
-	throw SqlError(SQL_ERROR_UNSUPPORTED, cur.line, "DELETE is not yet implemented.");
+	int  line = cur.line;
+	auto node = std::make_unique<AstDeleteStmt>(line);
+
+	cur.expect_keyword(SQL::Keywords::DELETE_);
+	cur.expect_keyword(SQL::Keywords::FROM);
+	node->table_name = cur.expect_identifier();
+
+	if (cur.try_keyword(SQL::Keywords::WHERE)) {
+		node->where_clause = parse_expr(cur);
+	}
+
+	cur.expect_symbol(';');
+	cur.expect_end();
+	return node;
 }
+
+/* ---------------------------------------------------------------------------
+ * ALTER TABLE name ADD [COLUMN] col type;
+ * ALTER TABLE name DROP [COLUMN] col;
+ * -------------------------------------------------------------------------*/
+static AstNodePtr parse_alter_table(TokenCursor& cur) {
+	int  line = cur.line;
+	auto node = std::make_unique<AstAlterTableStmt>(line);
+
+	cur.expect_keyword(SQL::Keywords::ALTER);
+	cur.expect_keyword(SQL::Keywords::TABLE);
+	node->table_name = cur.expect_identifier();
+
+	if (cur.try_keyword(SQL::Keywords::ADD)) {
+		node->operation = AstAlterTableStmt::Operation::ADD_COLUMN;
+		cur.try_keyword(SQL::Keywords::COLUMN);
+		node->column_name = cur.expect_identifier();
+		if (cur.peek_type() == TOKEN_IDENTIFIER || cur.peek_type() == TOKEN_KEYWORD) {
+			node->column_type = cur.consume().value;
+		} else {
+			throw SqlError(SQL_ERROR_SYNTAX, line, "Expected column type after column name.");
+		}
+	} else if (cur.try_keyword(SQL::Keywords::DROP)) {
+		node->operation = AstAlterTableStmt::Operation::DROP_COLUMN;
+		cur.try_keyword(SQL::Keywords::COLUMN);
+		node->column_name = cur.expect_identifier();
+	} else {
+		throw SqlError(SQL_ERROR_SYNTAX, line, "Expected ADD or DROP after ALTER TABLE.");
+	}
+
+	cur.expect_symbol(';');
+	cur.expect_end();
+	return node;
+}
+
+/* ===========================================================================
+ * Future statement stubs
+ * =========================================================================== */
 
 static AstNodePtr parse_drop_table(TokenCursor& cur) {
 	throw SqlError(SQL_ERROR_UNSUPPORTED, cur.line, "DROP TABLE is not yet implemented.");
@@ -509,7 +662,68 @@ static void print_node(const AstNode* node, std::vector<bool> path) {
 		break;
 	}
 
+	case AstNodeKind::STMT_DELETE: {
+		const auto& n = ast_cast<AstDeleteStmt>(*node);
+		std::cout << make_prefix(path)
+		          << "DeleteStmt  (line " << n.line << ")\n";
+		attr(static_cast<bool>(n.where_clause), "table: \"" + n.table_name + "\"");
+		if (n.where_clause) {
+			path.push_back(false);
+			print_attr("where:", path);
+			path.push_back(false);
+			print_node(n.where_clause.get(), path);
+			path.pop_back();
+			path.pop_back();
+		}
+		break;
+	}
+
+	case AstNodeKind::STMT_UPDATE: {
+		const auto& n = ast_cast<AstUpdateStmt>(*node);
+		std::cout << make_prefix(path)
+		          << "UpdateStmt  (line " << n.line << ")\n";
+		attr(true, "table: \"" + n.table_name + "\"");
+		path.push_back(static_cast<bool>(n.where_clause));
+		print_attr("set:", path);
+		print_children(n.assignments, path);
+		path.pop_back();
+		if (n.where_clause) {
+			path.push_back(false);
+			print_attr("where:", path);
+			path.push_back(false);
+			print_node(n.where_clause.get(), path);
+			path.pop_back();
+			path.pop_back();
+		}
+		break;
+	}
+
+	case AstNodeKind::STMT_ALTER_TABLE: {
+		const auto& n = ast_cast<AstAlterTableStmt>(*node);
+		std::cout << make_prefix(path)
+		          << "AlterTableStmt  (line " << n.line << ")\n";
+		attr(true, "table: \"" + n.table_name + "\"");
+		if (n.operation == AstAlterTableStmt::Operation::ADD_COLUMN) {
+			attr(true, "op: ADD COLUMN");
+			attr(true, "column: \"" + n.column_name + "\"");
+			attr(false, "type: \"" + n.column_type + "\"");
+		} else {
+			attr(true, "op: DROP COLUMN");
+			attr(false, "column: \"" + n.column_name + "\"");
+		}
+		break;
+	}
+
 	/* ---- Structural nodes ---- */
+
+	case AstNodeKind::NODE_ASSIGNMENT: {
+		const auto& n = ast_cast<AstAssignment>(*node);
+		std::cout << make_prefix(path) << "Assignment  \"" << n.column << "\"\n";
+		path.push_back(false);
+		print_node(n.value.get(), path);
+		path.pop_back();
+		break;
+	}
 
 	case AstNodeKind::NODE_SELECT_COL: {
 		const auto& n = ast_cast<AstSelectCol>(*node);
@@ -538,9 +752,11 @@ static void print_node(const AstNode* node, std::vector<bool> path) {
 
 	case AstNodeKind::EXPR_LITERAL: {
 		const auto& n = ast_cast<AstLiteral>(*node);
-		std::cout << make_prefix(path) << "Literal  "
-		          << (n.tag == AstLiteral::Tag::INTEGER ? "INT" : "STR")
-		          << "  \"" << n.value << "\"\n";
+		const char* tag_str = "STR";
+		if (n.tag == AstLiteral::Tag::INTEGER) tag_str = "INT";
+		else if (n.tag == AstLiteral::Tag::FLOAT) tag_str = "FLOAT";
+		else if (n.tag == AstLiteral::Tag::BOOL) tag_str = "BOOL";
+		std::cout << make_prefix(path) << "Literal  " << tag_str << "  \"" << n.value << "\"\n";
 		break;
 	}
 
